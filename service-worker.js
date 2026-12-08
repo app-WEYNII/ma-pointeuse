@@ -1,146 +1,104 @@
-// ═══════════════════════════════════════════════════════
-// Service Worker - Ma Pointeuse PWA
-// Gère le cache et le fonctionnement hors-ligne
-// ═══════════════════════════════════════════════════════
+// Service worker :
+//  - fichiers de l'app (same-origin) : réseau d'abord, le cache ne sert qu'hors ligne ;
+//  - CDN versionnés (cdnjs, jsDelivr, unpkg, Google Fonts, SDK Firebase sur gstatic) : cache d'abord ;
+//  - API Firebase et authentification Google : jamais interceptées.
+// VERSION sert seulement à nettoyer les anciens caches : plus besoin de l'incrémenter pour qu'une mise à jour arrive.
+const VERSION = 'v9';
+const PREFIX = 'pointeuse-';
+const CACHE = PREFIX + VERSION;
+const CDN_CACHE = PREFIX + 'cdn-' + VERSION;
+const PRECACHE = ['./', './index.html', './manifest.json', './icons/icon-192.png', './icons/icon-512.png'];
 
-// Nom du cache - changer la version force un rechargement complet
-var CACHE_NAME = 'pointeuse-v8';
-
-// Fichiers essentiels à mettre en cache pour le fonctionnement offline
-var URLS_TO_CACHE = [
-  './',
-  './index.html',
-  './manifest.json',
-  './icons/icon-192.png',
-  './icons/icon-512.png'
+// Requêtes que le SW ne doit JAMAIS intercepter : base temps réel, authentification.
+const BYPASS = [
+  /firebasedatabase\.app/,
+  /firebaseio\.com/,
+  /identitytoolkit/,
+  /securetoken/,
+  /accounts\.google\.com/,
+  /apis\.google\.com/,
+  /firebaseapp\.com/,
+  /googleapis\.com\/.*token/
 ];
 
-// URLs externes (CDN) à mettre en cache au premier chargement
-var CDN_URLS = [
-  'https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700;800&family=DM+Mono:wght@400;500&display=swap',
-  'https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js'
-];
+// CDN dont les URL sont versionnées : le contenu d'une URL ne change pas, on peut servir le cache d'abord.
+const CDN = /^https:\/\/(cdnjs\.cloudflare\.com|cdn\.jsdelivr\.net|unpkg\.com|fonts\.googleapis\.com|fonts\.gstatic\.com|www\.gstatic\.com\/firebasejs)\//;
+const estCDN = url => CDN.test(url) && !BYPASS.some(rx => rx.test(url));
 
-// ── INSTALL : mise en cache des fichiers essentiels ──
-self.addEventListener('install', function(event) {
-  console.log('[SW] Installation en cours...');
-  event.waitUntil(
-    caches.open(CACHE_NAME).then(function(cache) {
-      console.log('[SW] Mise en cache des fichiers essentiels');
-      // Cache les fichiers locaux (critique)
-      return cache.addAll(URLS_TO_CACHE).then(function() {
-        // Cache les CDN en best-effort (non bloquant si offline)
-        return Promise.allSettled(
-          CDN_URLS.map(function(url) {
-            return fetch(url, { mode: 'cors' }).then(function(response) {
-              if (response.ok) {
-                return cache.put(url, response);
-              }
-            }).catch(function() {
-              console.log('[SW] CDN non accessible (sera caché plus tard) :', url);
-            });
-          })
-        );
-      });
-    }).then(function() {
-      // Force l'activation immédiate du nouveau SW
-      return self.skipWaiting();
-    })
-  );
+// Délai max par requête CDN pendant l'installation : un CDN qui ne répond pas ne bloque pas l'installation.
+const DELAI_CDN = 8000;
+const avecDelai = opts => (AbortSignal.timeout ? { ...opts, signal: AbortSignal.timeout(DELAI_CDN) } : opts);
+
+// Met une ressource CDN en cache : CORS d'abord (utilisable par <script>, <link> et les polices),
+// sinon réponse opaque. Pour une feuille Google Fonts, met aussi en cache les fichiers de police.
+async function cacherCDN(c, url) {
+  let r = await fetch(url, avecDelai({ mode: 'cors' })).catch(err => err);
+  if (r instanceof Error) {
+    if (r.name === 'TimeoutError' || r.name === 'AbortError') return; // CDN muet : inutile de réessayer
+    r = null; // refus CORS : on retente en no-cors
+  }
+  if (!r || !r.ok) r = await fetch(url, avecDelai({ mode: 'no-cors' }));
+  if (!r.ok && r.type !== 'opaque') return;
+  if (r.ok && url.startsWith('https://fonts.googleapis.com/')) {
+    const css = await r.clone().text();
+    const polices = [...css.matchAll(/url\((https:\/\/fonts\.gstatic\.com\/[^)]+)\)/g)].map(m => m[1]);
+    await Promise.allSettled(polices.map(p => cacherCDN(c, p)));
+  }
+  await c.put(url, r);
+}
+
+self.addEventListener('install', e => {
+  e.waitUntil((async () => {
+    const c = await caches.open(CACHE);
+    await Promise.allSettled(PRECACHE.map(u => c.add(u)));
+    // Les <script>/<link> CDN du premier chargement partent avant que le SW contrôle la page :
+    // on les relève dans index.html pour que l'app marche hors ligne dès la première visite.
+    try {
+      const html = await (await fetch('./index.html', { cache: 'no-cache' })).text();
+      const urls = [...new Set([...html.matchAll(/["'`](https:\/\/[^"'`\s]+)["'`]/g)]
+        .map(m => m[1].replace(/&amp;/g, '&')).filter(estCDN))];
+      const cdn = await caches.open(CDN_CACHE);
+      await Promise.allSettled(urls.map(u => cdn.match(u, { ignoreVary: true }).then(hit => hit || cacherCDN(cdn, u))));
+    } catch (err) { /* hors ligne à l'installation : les CDN seront mis en cache au fil de l'eau */ }
+    await self.skipWaiting();
+  })());
 });
 
-// ── ACTIVATE : nettoyage des anciens caches ──
-self.addEventListener('activate', function(event) {
-  console.log('[SW] Activation...');
-  event.waitUntil(
-    caches.keys().then(function(cacheNames) {
-      return Promise.all(
-        cacheNames.map(function(name) {
-          // Supprime tout cache qui n'est pas la version actuelle
-          if (name !== CACHE_NAME) {
-            console.log('[SW] Suppression ancien cache :', name);
-            return caches.delete(name);
-          }
-        })
-      );
-    }).then(function() {
-      // Prend le contrôle immédiat de toutes les pages
-      return self.clients.claim();
-    })
-  );
+self.addEventListener('activate', e => {
+  e.waitUntil((async () => {
+    const keys = await caches.keys();
+    // Toutes les PWA partagent l'origine app-weynii.github.io (donc le même Cache Storage) :
+    // on ne purge que les anciens caches de CETTE app, jamais ceux des autres.
+    await Promise.all(keys.filter(k => k.startsWith(PREFIX) && k !== CACHE && k !== CDN_CACHE).map(k => caches.delete(k)));
+    await self.clients.claim();
+  })());
 });
 
-// ── FETCH : stratégie Network-First avec fallback cache ──
-// Pour les fichiers locaux : essaie le réseau d'abord, sinon le cache
-// Pour les CDN : utilise le cache d'abord (plus rapide), réseau en backup
-self.addEventListener('fetch', function(event) {
-  var url = event.request.url;
+self.addEventListener('fetch', e => {
+  const req = e.request;
+  if (req.method !== 'GET') return;
+  if (BYPASS.some(rx => rx.test(req.url))) return; // Firebase / Google Auth : jamais intercepté
 
-  // Ignore les requêtes non-GET (POST, etc.)
-  if (event.request.method !== 'GET') return;
-
-  // Pour les polices Google Fonts (cache-first, elles changent rarement)
-  if (url.indexOf('fonts.googleapis.com') !== -1 || url.indexOf('fonts.gstatic.com') !== -1) {
-    event.respondWith(
-      caches.match(event.request).then(function(cached) {
-        if (cached) return cached;
-        return fetch(event.request).then(function(response) {
-          if (response.ok) {
-            var clone = response.clone();
-            caches.open(CACHE_NAME).then(function(cache) {
-              cache.put(event.request, clone);
-            });
-          }
-          return response;
-        }).catch(function() {
-          // Offline et pas en cache — rien à faire
-          return new Response('', { status: 503 });
-        });
-      })
-    );
+  if (estCDN(req.url)) {
+    // CDN versionné : cache d'abord, réseau sinon (et mise en cache au passage).
+    e.respondWith((async () => {
+      const cdn = await caches.open(CDN_CACHE);
+      const hit = await cdn.match(req, { ignoreVary: true });
+      if (hit) return hit;
+      const r = await fetch(req);
+      if (r.ok || r.type === 'opaque') cdn.put(req, r.clone());
+      return r;
+    })());
     return;
   }
 
-  // Pour Chart.js CDN (cache-first)
-  if (url.indexOf('cdnjs.cloudflare.com') !== -1) {
-    event.respondWith(
-      caches.match(event.request).then(function(cached) {
-        if (cached) return cached;
-        return fetch(event.request).then(function(response) {
-          if (response.ok) {
-            var clone = response.clone();
-            caches.open(CACHE_NAME).then(function(cache) {
-              cache.put(event.request, clone);
-            });
-          }
-          return response;
-        });
-      })
-    );
-    return;
-  }
-
-  // Pour les fichiers locaux (network-first : pour récupérer les mises à jour)
-  event.respondWith(
-    fetch(event.request).then(function(response) {
-      // Met à jour le cache avec la nouvelle version
-      if (response.ok) {
-        var clone = response.clone();
-        caches.open(CACHE_NAME).then(function(cache) {
-          cache.put(event.request, clone);
-        });
-      }
-      return response;
-    }).catch(function() {
-      // Pas de réseau → sert depuis le cache
-      return caches.match(event.request).then(function(cached) {
-        if (cached) return cached;
-        // Fallback : si c'est une navigation, renvoie index.html
-        if (event.request.mode === 'navigate') {
-          return caches.match('./index.html');
-        }
-        return new Response('Offline', { status: 503 });
-      });
-    })
-  );
+  if (new URL(req.url).origin !== self.location.origin) return; // autres domaines (API…) : réseau direct
+  const nav = req.mode === 'navigate';
+  // cache: 'no-cache' revalide auprès du serveur (sinon GitHub Pages laisse le navigateur garder ~10 min).
+  // Une requête navigate ne peut pas être recréée avec des options : on passe par son URL.
+  const net = nav ? fetch(req.url, { cache: 'no-cache' }) : fetch(req, { cache: 'no-cache' });
+  e.respondWith(net.then(r => {
+    if (r.ok) { const copy = r.clone(); caches.open(CACHE).then(c => c.put(nav ? './index.html' : req, copy)); }
+    return r;
+  }).catch(() => caches.match(nav ? './index.html' : req)));
 });
